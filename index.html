@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Bot status</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#15181d; --mute:#6b7280; --line:#e5e7eb; --pos:#0f8a4b; --neg:#c0392b; --acc:#2f5bd3; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --ink:#e7e9ee; --mute:#9aa1ad; --line:#2a2f38; --pos:#3ccf85; --neg:#ff6b5e; --acc:#7da2ff; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:18px 14px 40px; }
+  h1 { font-size:20px; margin:4px 0 2px; }
+  .mute { color:var(--mute); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin:12px 0; }
+  button { font:inherit; border:1px solid var(--line); background:var(--card); color:var(--ink); padding:9px 14px; border-radius:9px; cursor:pointer; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+  input[type=password] { font:inherit; width:100%; padding:10px; border-radius:9px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; }
+  .stat .v { font-size:22px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .stat .k { color:var(--mute); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .pos { color:var(--pos); } .neg { color:var(--neg); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:14px; }
+  td, th { padding:6px 4px; border-bottom:1px solid var(--line); text-align:left; }
+  th { color:var(--mute); font-weight:500; font-size:12px; }
+  td.r, th.r { text-align:right; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+  .warn { border-color:var(--neg); color:var(--neg); }
+  .hidden { display:none; }
+  svg { width:100%; height:120px; display:block; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Paper trading status</h1>
+  <div class="mute" id="sub">Encrypted. Enter your passphrase to view.</div>
+
+  <div class="card" id="lock">
+    <div class="row" style="flex-direction:column; align-items:stretch">
+      <input type="password" id="pw" placeholder="Passphrase" autocomplete="current-password">
+      <label class="mute"><input type="checkbox" id="remember"> Remember on this device</label>
+      <div class="row"><button class="primary" id="unlock">Unlock</button><span class="mute" id="err"></span></div>
+    </div>
+  </div>
+
+  <div id="app" class="hidden">
+    <div class="row" style="margin-top:10px">
+      <button id="refresh">↻ Refresh</button>
+      <button id="lockbtn">Lock</button>
+      <span class="mute" id="age"></span>
+    </div>
+    <div class="card" id="health"></div>
+    <div class="row" id="tabs"></div>
+    <div id="view"></div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money = v => (v < 0 ? "−$" : "$") + Math.abs(v).toFixed(2);
+const signed = v => (v > 0 ? "+" : v < 0 ? "−" : "") + "$" + Math.abs(v).toFixed(2);
+const cls = v => v > 0 ? "pos" : v < 0 ? "neg" : "";
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const ago = ts => { const m = Math.round((Date.now() / 1000 - ts) / 60); return m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.round(m / 60) + " h ago"; };
+const when = ts => new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+let DATA = null, CUR = 0;
+
+async function decrypt(blob, pass) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: b64(blob.salt), iterations: blob.iter, hash: "SHA-256" },
+                                            base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(blob.iv) }, key, b64(blob.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
+async function load(pass) {
+  const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
+  if (!r.ok) throw new Error("status file not published yet");
+  return decrypt(await r.json(), pass);
+}
+
+function pass() { return sessionStorage.getItem("pw") || localStorage.getItem("pw"); }
+
+async function unlock(p, remember) {
+  $("err").textContent = "Unlocking…";
+  try {
+    DATA = await load(p);
+    sessionStorage.setItem("pw", p);
+    if (remember) localStorage.setItem("pw", p);
+    $("lock").classList.add("hidden"); $("app").classList.remove("hidden"); $("err").textContent = "";
+    render();
+  } catch (e) {
+    $("err").textContent = e.name === "OperationError" ? "Wrong passphrase." : "Could not load: " + e.message;
+    sessionStorage.removeItem("pw"); localStorage.removeItem("pw");
+  }
+}
+
+function spark(curve, start) {
+  if (curve.length < 2) return '<div class="mute">Equity curve appears after a couple of settled bands.</div>';
+  const pts = [[0, start], ...curve.map((c, i) => [i + 1, c[1]])], W = 700, H = 120, P = 6;
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys, start), y1 = Math.max(...ys, start);
+  const X = x => P + (x - x0) / (x1 - x0 || 1) * (W - 2 * P), Y = y => H - P - (y - y0) / (y1 - y0 || 1) * (H - 2 * P);
+  const d = pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join(" ");
+  const col = ys[ys.length - 1] >= start ? "var(--pos)" : "var(--neg)";
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="equity curve">
+    <line x1="0" x2="${W}" y1="${Y(start)}" y2="${Y(start)}" stroke="var(--line)" stroke-dasharray="4 4"/>
+    <path d="${d}" fill="none" stroke="${col}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+    <div class="mute">One step per settled band · dashed line = starting balance ${money(start)}</div>`;
+}
+
+function render() {
+  const d = DATA, stale = Date.now() / 1000 - d.generated > 45 * 60;
+  $("age").textContent = "Snapshot " + ago(d.generated);
+  $("sub").textContent = "Mode: " + d.mode.toUpperCase() + (d.enabled ? "" : " (disabled)");
+  const s = d.surprise;
+  $("health").innerHTML = `
+    <div class="row">
+      <span class="pill ${d.bot_running === false ? "warn" : ""}">Bot ${d.bot_running === false ? "STOPPED" : d.bot_running ? "running" : "status unknown"}</span>
+      ${d.bot_last_log ? `<span class="pill">last activity ${ago(d.bot_last_log)}</span>` : ""}
+      ${stale ? '<span class="pill warn">snapshot is old: the server may be down</span>' : ""}
+    </div>
+    <div class="mute" style="margin-top:8px">${s ? `Market surprise (last 24h): <b>${Math.round(s.pct * 100)}th percentile</b> — ${s.pct >= 0.8 ? "extra after-surprise bands are ON" : "calm: only the hourly band trades"}` : "Market surprise not measurable yet."}</div>`;
+  $("tabs").innerHTML = d.strategies.map((st, i) =>
+    `<button data-i="${i}" class="${i === CUR ? "on" : ""}">${esc(st.id)}${st.live ? " · LIVE" : ""}</button>`).join("");
+  $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => { CUR = +b.dataset.i; render(); });
+  const st = d.strategies[CUR], pl = st.equity - st.start;
+  const why = Object.entries(st.why_24h).sort((a, b) => b[1] - a[1]);
+  $("view").innerHTML = `
+    <div class="card">
+      <div class="mute">${esc(st.note)}</div>
+      ${st.killed ? '<p class="neg"><b>Kill-switch active</b> — this strategy has stopped.</p>' : ""}
+      <div class="grid" style="margin-top:10px">
+        <div class="stat"><div class="k">Equity</div><div class="v">${money(st.equity)}</div></div>
+        <div class="stat"><div class="k">Total P&amp;L</div><div class="v ${cls(pl)}">${signed(pl)}</div></div>
+        <div class="stat"><div class="k">Today</div><div class="v ${cls(st.today)}">${signed(st.today)}</div></div>
+        <div class="stat"><div class="k">Bands settled</div><div class="v">${st.settled}</div></div>
+        <div class="stat"><div class="k">Win rate</div><div class="v">${st.settled ? Math.round(100 * st.wins / st.settled) + "%" : "—"}</div></div>
+        <div class="stat"><div class="k">Avg / band</div><div class="v ${cls(st.avg)}">${st.settled ? signed(st.avg) : "—"}</div></div>
+      </div>
+      <p class="mute" style="margin-bottom:0">t-stat ${st.t.toFixed(2)} —
+        ${st.settled >= 150 && st.t > 2 ? "<b class='pos'>edge looks real</b>" : `not proven yet (need 150+ bands and t &gt; 2; ${st.settled}/150 so far)`}
+        ${st.open ? ` · ${st.open} band(s) open now` : ""}</p>
+    </div>
+    <div class="card"><b>Equity</b>${spark(st.curve, st.start)}</div>
+    <div class="card"><b>Recent bands</b>
+      ${st.trades.length ? `<table><tr><th>Settles</th><th>Band</th><th class="r">Pairs</th><th class="r">Cost</th><th class="r">Result</th></tr>
+        ${st.trades.map(t => `<tr><td>${when(t.close)}</td><td>${t.kind === 'roll' ? 'roll ' + (t.side || '').toUpperCase() + ' ' + (t.A ?? t.B) : t.A + '–' + t.B + (t.layer ? ' (layer ' + (t.layer + 1) + ')' : '')}</td><td class="r">${t.n}</td><td class="r">${money(t.cost)}</td>
+          <td class="r ${t.pnl == null ? "" : cls(t.pnl)}">${t.pnl == null ? esc(t.status) : signed(t.pnl)}</td></tr>`).join("")}</table>`
+        : '<div class="mute">No bands yet.</div>'}
+    </div>
+    <div class="card"><b>Last 24 hours: what it decided</b>
+      ${why.length ? `<table>${why.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="r">${v}</td></tr>`).join("")}</table>` : '<div class="mute">No decisions in the last 24 hours.</div>'}
+    </div>`;
+}
+
+$("unlock").onclick = () => unlock($("pw").value, $("remember").checked);
+$("pw").onkeydown = e => { if (e.key === "Enter") $("unlock").click(); };
+$("refresh").onclick = async () => { $("age").textContent = "Refreshing…"; try { DATA = await load(pass()); render(); } catch (e) { $("age").textContent = "Refresh failed: " + e.message; } };
+$("lockbtn").onclick = () => { sessionStorage.removeItem("pw"); localStorage.removeItem("pw"); DATA = null; $("pw").value = "";
+  $("app").classList.add("hidden"); $("lock").classList.remove("hidden"); $("sub").textContent = "Encrypted. Enter your passphrase to view."; };
+if (pass()) unlock(pass(), !!localStorage.getItem("pw"));
+</script>
+</body>
+</html>
